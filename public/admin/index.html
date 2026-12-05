@@ -639,6 +639,10 @@
       el("option", { value: "approved" }, "Approved"),
       el("option", { value: "posted" }, "Posted"),
       el("option", { value: "failed" }, "Failed"));
+    const approveBtn = el("button", {
+      class: "sm primary", id: "review-approve-selected", text: "Approve selected",
+      disabled: "", onclick: approveSelectedReviews,
+    });
     const delBtn = el("button", {
       class: "sm danger", id: "review-del-selected", text: "Delete selected",
       disabled: "", onclick: deleteSelectedReviews,
@@ -648,6 +652,7 @@
       el("div", { class: "toolbar" },
         el("button", { class: "sm primary", text: "Import reviews", onclick: importReviews }),
         filterSel,
+        approveBtn,
         delBtn),
       el("div", { id: "review-list-wrap" }));
     loadReviews("");
@@ -865,11 +870,44 @@
       btn.disabled = ids.length === 0;
       btn.textContent = ids.length ? `Delete selected (${ids.length})` : "Delete selected";
     }
+    const approveBtn = $("#review-approve-selected");
+    if (approveBtn) {
+      approveBtn.disabled = ids.length === 0;
+      approveBtn.textContent = ids.length ? `Approve selected (${ids.length})` : "Approve selected";
+    }
     const boxes = [...document.querySelectorAll("#review-list-wrap tbody input[type=checkbox]")];
     const all = $("#review-select-all");
     if (all) {
       all.checked = boxes.length > 0 && boxes.every((c) => c.checked);
       all.indeterminate = boxes.some((c) => c.checked) && !all.checked;
+    }
+  }
+
+  // Bulk-approve the selected reviews' draft replies. Each review is approved
+  // independently: a review that can't be approved (already posted, or no
+  // non-empty draft reply) fails on the server with a 4xx but must not abort the
+  // rest, so we tolerate per-item failures and report a summary.
+  async function approveSelectedReviews() {
+    const ids = selectedReviewIds();
+    if (!ids.length) return;
+    if (!confirm(`Approve ${ids.length} selected repl${ids.length === 1 ? "y" : "ies"}?`)) return;
+    const btn = $("#review-approve-selected");
+    if (btn) { btn.disabled = true; btn.textContent = "Approving…"; }
+    let ok = 0;
+    const failures = [];
+    for (const id of ids) {
+      try {
+        await api(`/admin/api/reviews/${id}/reply/approve`, { method: "POST", body: {} });
+        ok++;
+      } catch (ex) {
+        failures.push(ex.message || "approve failed");
+      }
+    }
+    $("#detail-col").replaceChildren();
+    refreshReviewList();
+    if (failures.length) {
+      const reasons = [...new Set(failures)].join("; ");
+      alert(`Approved ${ok} of ${ids.length}. ${failures.length} skipped: ${reasons}`);
     }
   }
 
@@ -1424,8 +1462,17 @@
   function renderApprovedTable(wrap, reviews, global) {
     if (!reviews.length) { wrap.replaceChildren(el("div", { class: "empty", text: "Nothing awaiting posting." })); return; }
     const tbody = el("tbody");
+    const checks = [];
     for (const r of reviews) {
-      const cells = [];
+      // Only API-linked rows can be posted to Google in bulk; unlinked rows
+      // (manual/HTML imports) need the copy + mark-posted flow, so their
+      // checkbox is disabled and excluded from "Send selected to Google".
+      const check = el("input", { type: "checkbox", "data-id": r._id,
+        disabled: r.googleLinked ? null : "",
+        title: r.googleLinked ? "" : "Not linked to Google — post manually",
+        onchange: () => updateApprovedSelection(wrap) });
+      checks.push(check);
+      const cells = [el("td", {}, check)];
       if (global) cells.push(el("td", { text: r.projectName || "—" }));
       cells.push(
         el("td", { text: r.author?.name || "—" }),
@@ -1438,12 +1485,71 @@
       tr.append(approvedActionsCell(r, global, tr, wrap));
       tbody.append(tr);
     }
-    const head = el("tr", {});
+    const selectAll = el("input", { type: "checkbox", id: "approved-select-all", onchange: () => {
+      checks.forEach((c) => { if (!c.disabled) c.checked = selectAll.checked; });
+      updateApprovedSelection(wrap);
+    } });
+    const head = el("tr", {}, el("th", {}, selectAll));
     if (global) head.append(el("th", {}, "Client"));
     head.append(
       el("th", {}, "Reviewer"), el("th", {}, "Rating"), el("th", {}, "Review"),
       el("th", {}, "Approved reply"), el("th", {}, "Approved"), el("th", {}, "Posting"), el("th", {}, ""));
-    wrap.replaceChildren(el("table", {}, el("thead", {}, head), tbody));
+    const postBtn = el("button", {
+      class: "sm primary", id: "approved-post-selected", text: "Send selected to Google",
+      disabled: "", onclick: () => postSelectedToGoogle(wrap, global),
+    });
+    wrap.replaceChildren(
+      el("div", { class: "toolbar" }, postBtn),
+      el("table", {}, el("thead", {}, head), tbody));
+    updateApprovedSelection(wrap);
+  }
+
+  function selectedApprovedIds(wrap) {
+    return [...wrap.querySelectorAll("tbody input[type=checkbox]:checked")]
+      .map((c) => c.getAttribute("data-id"))
+      .filter(Boolean);
+  }
+
+  function updateApprovedSelection(wrap) {
+    const ids = selectedApprovedIds(wrap);
+    const btn = wrap.querySelector("#approved-post-selected");
+    if (btn) {
+      btn.disabled = ids.length === 0;
+      btn.textContent = ids.length ? `Send selected to Google (${ids.length})` : "Send selected to Google";
+    }
+    const boxes = [...wrap.querySelectorAll("tbody input[type=checkbox]:not([disabled])")];
+    const all = wrap.querySelector("#approved-select-all");
+    if (all) {
+      all.checked = boxes.length > 0 && boxes.every((c) => c.checked);
+      all.indeterminate = boxes.some((c) => c.checked) && !all.checked;
+    }
+  }
+
+  // Bulk-post the selected approved replies to Google. Posting is live and
+  // irreversible, so each reply is posted independently and per-item failures
+  // (e.g. a revoked Google link) are tolerated and summarised rather than
+  // aborting the rest.
+  async function postSelectedToGoogle(wrap, global) {
+    const ids = selectedApprovedIds(wrap);
+    if (!ids.length) return;
+    if (!confirm(`Post ${ids.length} repl${ids.length === 1 ? "y" : "ies"} to Google? They go live on the Business Profile immediately.`)) return;
+    const btn = wrap.querySelector("#approved-post-selected");
+    if (btn) { btn.disabled = true; btn.textContent = "Posting…"; }
+    let ok = 0;
+    const failures = [];
+    for (const id of ids) {
+      try {
+        await api(`/admin/api/reviews/${id}/publish`, { method: "POST", body: {} });
+        ok++;
+      } catch (ex) {
+        failures.push(ex.message || "post failed");
+      }
+    }
+    if (global) loadGlobalApproved(); else loadApproved();
+    if (failures.length) {
+      const reasons = [...new Set(failures)].join("; ");
+      alert(`Posted ${ok} of ${ids.length}. ${failures.length} failed: ${reasons}`);
+    }
   }
 
   // API-linked rows post straight to Google; everything else (HTML/manual
