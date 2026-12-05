@@ -639,6 +639,10 @@
       el("option", { value: "approved" }, "Approved"),
       el("option", { value: "posted" }, "Posted"),
       el("option", { value: "failed" }, "Failed"));
+    const approveBtn = el("button", {
+      class: "sm primary", id: "review-approve-selected", text: "Approve selected",
+      disabled: "", onclick: approveSelectedReviews,
+    });
     const delBtn = el("button", {
       class: "sm danger", id: "review-del-selected", text: "Delete selected",
       disabled: "", onclick: deleteSelectedReviews,
@@ -648,6 +652,7 @@
       el("div", { class: "toolbar" },
         el("button", { class: "sm primary", text: "Import reviews", onclick: importReviews }),
         filterSel,
+        approveBtn,
         delBtn),
       el("div", { id: "review-list-wrap" }));
     loadReviews("");
@@ -865,11 +870,44 @@
       btn.disabled = ids.length === 0;
       btn.textContent = ids.length ? `Delete selected (${ids.length})` : "Delete selected";
     }
+    const approveBtn = $("#review-approve-selected");
+    if (approveBtn) {
+      approveBtn.disabled = ids.length === 0;
+      approveBtn.textContent = ids.length ? `Approve selected (${ids.length})` : "Approve selected";
+    }
     const boxes = [...document.querySelectorAll("#review-list-wrap tbody input[type=checkbox]")];
     const all = $("#review-select-all");
     if (all) {
       all.checked = boxes.length > 0 && boxes.every((c) => c.checked);
       all.indeterminate = boxes.some((c) => c.checked) && !all.checked;
+    }
+  }
+
+  // Bulk-approve the selected reviews' draft replies. Each review is approved
+  // independently: a review that can't be approved (already posted, or no
+  // non-empty draft reply) fails on the server with a 4xx but must not abort the
+  // rest, so we tolerate per-item failures and report a summary.
+  async function approveSelectedReviews() {
+    const ids = selectedReviewIds();
+    if (!ids.length) return;
+    if (!confirm(`Approve ${ids.length} selected repl${ids.length === 1 ? "y" : "ies"}?`)) return;
+    const btn = $("#review-approve-selected");
+    if (btn) { btn.disabled = true; btn.textContent = "Approving…"; }
+    let ok = 0;
+    const failures = [];
+    for (const id of ids) {
+      try {
+        await api(`/admin/api/reviews/${id}/reply/approve`, { method: "POST", body: {} });
+        ok++;
+      } catch (ex) {
+        failures.push(ex.message || "approve failed");
+      }
+    }
+    $("#detail-col").replaceChildren();
+    refreshReviewList();
+    if (failures.length) {
+      const reasons = [...new Set(failures)].join("; ");
+      alert(`Approved ${ok} of ${ids.length}. ${failures.length} skipped: ${reasons}`);
     }
   }
 
